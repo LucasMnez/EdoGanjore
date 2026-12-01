@@ -181,9 +181,11 @@
   .tile-label b { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .tile-label .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--live); flex: none; }
   .tile.paused .tile-label .dot, .tile.wait .tile-label .dot { background: var(--warn); }
-  .tile-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; opacity: 0; transition: opacity .15s; }
-  .tile:hover .tile-actions, .tile:focus-within .tile-actions { opacity: 1; }
-  @media (hover: none) { .tile-actions { opacity: 1; } }
+  .tile-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+  /* o volume fica sempre à vista; os outros botões aparecem ao passar o mouse */
+  .tile-actions > :not(.vol) { opacity: 0; transition: opacity .15s; }
+  .tile:hover .tile-actions > *, .tile:focus-within .tile-actions > * { opacity: 1; }
+  @media (hover: none) { .tile-actions > * { opacity: 1; } }
   .tile-actions button { min-width: 36px; height: 36px; border: 0; border-radius: 9px; background: rgba(18,18,20,.85); color: var(--text); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px; font-size: 13px; font-weight: 600; padding: 0 9px; }
   .tile-actions button:hover { background: var(--panel-2); }
   .tile-actions button.on { color: var(--ok); }
@@ -191,6 +193,9 @@
   .tile-actions .vol button { background: transparent; }
   .a-volume { width: 96px; accent-color: var(--ok); cursor: pointer; }
   .a-volume.muted { opacity: .45; }
+  .vol-none { display: none; font-size: 12px; color: var(--muted); }
+  .vol.noaudio .a-volume { display: none; } .vol.noaudio .vol-none { display: inline; }
+  .vol.noaudio button { cursor: default; opacity: .6; }
   .tiles.focus .tile:not(.main) .tile-actions, .tiles.focus .tile:not(.main) .tile-stats, .tiles.focus .tile:not(.main) .tile-zoom { display: none; }
   .tile-watch { position: absolute; left: 10px; bottom: 10px; display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-2); background: rgba(18,18,20,.8); border-radius: 6px; padding: 3px 8px; pointer-events: none; z-index: 2; }
   .tile-zoom { position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%); font: 600 11px var(--mono); color: var(--accent-text); background: rgba(18,18,20,.85); border-radius: 6px; padding: 3px 7px; }
@@ -459,6 +464,7 @@
         <div class="vol hidden">
           <button type="button" class="a-audio" aria-label="Ativar som" title="Som desta tela"><svg width="16" height="16"><use href="#i-mute"/></svg></button>
           <input type="range" class="a-volume" min="0" max="100" step="5" aria-label="Volume" title="Volume">
+          <span class="vol-none">Sem som</span>
         </div>
         <button type="button" class="a-pip other-only" aria-label="Janela flutuante" title="Janela flutuante: fica por cima do jogo"><svg width="16" height="16"><use href="#i-pip"/></svg></button>
         <button type="button" class="a-focus" aria-label="Destacar" title="Destacar"><svg width="16" height="16"><use href="#i-focus"/></svg></button>
@@ -863,7 +869,9 @@ class Tile {
     over.querySelector(".t-sub").textContent = sub || "";
     this.el.classList.toggle("wait", state === "joining" || state === "error");
     this.el.classList.toggle("paused", state === "paused");
-    this.el.querySelector(".vol").classList.toggle("hidden", !(state === "live" && this.hasAudio && !this.self));
+    const vol = this.el.querySelector(".vol");
+    vol.classList.toggle("hidden", this.self || !["live", "paused"].includes(state));
+    vol.classList.toggle("noaudio", !this.hasAudio);   // quem transmite não mandou áudio
     this.renderAudio();
   }
   setWatchers(n) {
@@ -894,7 +902,9 @@ class Tile {
   renderAudio() {
     const muted = this.video.muted, b = this.el.querySelector(".a-audio"), r = this.el.querySelector(".a-volume");
     b.classList.toggle("on", !muted);
-    b.setAttribute("aria-label", muted ? "Ativar som" : "Silenciar");
+    b.disabled = !this.hasAudio;
+    b.setAttribute("aria-label", !this.hasAudio ? "Esta tela está sem som" : muted ? "Ativar som" : "Silenciar");
+    b.title = !this.hasAudio ? "Quem compartilha não está enviando áudio" : muted ? "Ativar o som desta tela" : "Silenciar esta tela (só para você)";
     b.querySelector("use").setAttribute("href", muted ? "#i-mute" : "#i-vol");
     r.value = this.volume;
     r.classList.toggle("muted", muted);
