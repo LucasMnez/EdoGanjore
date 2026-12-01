@@ -404,7 +404,7 @@
           <label class="inline-lbl">Áudio
             <select id="host-asrc"></select>
           </label>
-          <p class="muted" style="font-size:12px">O navegador não separa o som de uma janela: "do navegador" manda o som do PC inteiro, Discord junto. Para mandar só o jogo, jogue a saída do jogo num cabo virtual (ex.: VB-CABLE) e escolha ele aqui.</p>
+          <p class="muted" style="font-size:12px">"Do navegador": ao compartilhar a janela do jogo, vai só o som dela se o navegador souber separar; senão vai o som do PC inteiro, Discord junto. Nesse caso dá para mandar só o jogo por um cabo virtual (ex.: VB-CABLE) escolhido aqui.</p>
           <div class="stats">
             <div><span>Quadros</span><b id="st-fps">–</b></div>
             <div><span>Taxa enviada</span><b id="st-rate">–</b></div>
@@ -1244,13 +1244,22 @@ const host = {
   /** Pede a tela ao navegador. Ao trocar janela, substitui a faixa em todas as conexões. */
   async capture() {
     const p = PRESETS[this.preset], browserAudio = this.wantAudio && !this.audioSrc;
-    const stream = await navigator.mediaDevices.getDisplayMedia({
+    const opts = {
       video: { width: { max: 1920 }, height: { max: 1080 }, frameRate: { ideal: p.fps, max: p.fps } },
       // com áudio, o seletor do navegador mostra a caixa "Compartilhar áudio" (aba ou sistema).
       // restrictOwnAudio: não recaptura o som desta página (as telas dos outros na sala).
       audio: browserAudio ? { restrictOwnAudio: true } : false,
       ...(browserAudio ? { systemAudio: "include" } : {}),
-    });
+    };
+    let stream;
+    try {
+      // windowAudio "window": ao escolher uma janela, só o som dela (o jogo), sem o resto do PC.
+      // Navegador que ainda não conhece esse valor recusa na hora (TypeError); aí vai sem ele.
+      stream = await navigator.mediaDevices.getDisplayMedia(browserAudio ? { ...opts, windowAudio: "window" } : opts);
+    } catch (e) {
+      if (!browserAudio || e.name !== "TypeError") throw e;
+      stream = await navigator.mediaDevices.getDisplayMedia(opts);
+    }
     let audio = stream.getAudioTracks()[0] || null;
     if (this.wantAudio && this.audioSrc) {
       // áudio de um dispositivo (cabo virtual com só o jogo), no lugar do som do sistema
