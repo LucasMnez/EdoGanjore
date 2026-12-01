@@ -401,6 +401,10 @@
           <label class="inline-lbl">Codec
             <select id="host-codec"></select>
           </label>
+          <label class="inline-lbl">Áudio
+            <select id="host-asrc"></select>
+          </label>
+          <p class="muted" style="font-size:12px">O navegador não separa o som de uma janela: "do navegador" manda o som do PC inteiro, Discord junto. Para mandar só o jogo, jogue a saída do jogo num cabo virtual (ex.: VB-CABLE) e escolha ele aqui.</p>
           <div class="stats">
             <div><span>Quadros</span><b id="st-fps">–</b></div>
             <div><span>Taxa enviada</span><b id="st-rate">–</b></div>
@@ -572,6 +576,14 @@ function isRelayed(stats) {
 }
 
 /** Aplica oferta/resposta/candidato num RTCPeerConnection (com fila de candidatos). */
+/** Áudio de jogo em estéreo e com taxa de música (o padrão do WebRTC é voz em mono). */
+function opusStereo(sdp) {
+  const pt = sdp.match(/a=rtpmap:(\d+) opus\/48000/i)?.[1];
+  if (!pt) return sdp;
+  return sdp.replace(new RegExp(`a=fmtp:${pt} ([^\\r\\n]*)`), (line, params) =>
+    /stereo=1/.test(params) ? line : `a=fmtp:${pt} ${params};stereo=1;sprop-stereo=1;maxaveragebitrate=128000`);
+}
+
 async function applySignal(pc, data, reply) {
   if (data.sdp) {
     await pc.setRemoteDescription(data.sdp);
@@ -1227,23 +1239,30 @@ $("#share-toggle").onclick = () => host.live ? host.stop() : startSharing(room.c
    =================================================================== */
 const host = {
   ws: null, live: false, stream: null, track: null, audioTrack: null, room: "", preset: "game", codec: "video/h264",
-  paused: false, wantAudio: false, peers: new Map(), viewers: new Map(), statsTimer: null, selfTile: null,
+  paused: false, wantAudio: false, audioSrc: store.get("audioSrc", ""), peers: new Map(), viewers: new Map(), statsTimer: null, selfTile: null,
 
   /** Pede a tela ao navegador. Ao trocar janela, substitui a faixa em todas as conexões. */
   async capture() {
-    const p = PRESETS[this.preset];
+    const p = PRESETS[this.preset], browserAudio = this.wantAudio && !this.audioSrc;
     const stream = await navigator.mediaDevices.getDisplayMedia({
       video: { width: { max: 1920 }, height: { max: 1080 }, frameRate: { ideal: p.fps, max: p.fps } },
-      // com áudio, o seletor do navegador mostra a caixa "Compartilhar áudio" (aba ou sistema)
-      audio: this.wantAudio,
-      ...(this.wantAudio ? { systemAudio: "include" } : {}),
+      // com áudio, o seletor do navegador mostra a caixa "Compartilhar áudio" (aba ou sistema).
+      // restrictOwnAudio: não recaptura o som desta página (as telas dos outros na sala).
+      audio: browserAudio ? { restrictOwnAudio: true } : false,
+      ...(browserAudio ? { systemAudio: "include" } : {}),
     });
+    let audio = stream.getAudioTracks()[0] || null;
+    if (this.wantAudio && this.audioSrc) {
+      // áudio de um dispositivo (cabo virtual com só o jogo), no lugar do som do sistema
+      audio = await this.deviceTrack().catch(e => { toast("Não consegui abrir o dispositivo de áudio: " + e.message); return null; });
+      if (audio) stream.addTrack(audio);
+    }
     const track = stream.getVideoTracks()[0];
     track.contentHint = p.hint;           // diz ao encoder o que priorizar
     track.onended = () => { if (this.track === track) this.stop(); }; // "parar compartilhamento" do navegador, ou a janela fechou
     const old = this.stream;
     this.stream = stream; this.track = track;
-    this.audioTrack = stream.getAudioTracks()[0] || null;
+    this.audioTrack = audio;
     if (this.selfTile) this.selfTile.video.srcObject = stream;
     for (const pc of this.peers.values()) {
       await pc.vtr.sender.replaceTrack(this.paused ? null : track).catch(() => {});
@@ -1257,6 +1276,67 @@ const host = {
     }
     old?.getTracks().forEach(t => t.stop());
     this.renderAudio();
+  },
+
+  /** Abre o dispositivo de entrada escolhido, sem os filtros de voz (estragam som de jogo). */
+  async deviceTrack(id = this.audioSrc) {
+    const s = await navigator.mediaDevices.getUserMedia({ audio: {
+      deviceId: { exact: id }, echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 2,
+    } });
+    const t = s.getAudioTracks()[0];
+    t.contentHint = "music";
+    return t;
+  },
+
+  /** Troca só a faixa de áudio em todas as conexões (acrescenta e renegocia onde ainda não havia). */
+  async swapAudio(track) {
+    const old = this.audioTrack;
+    if (old) { this.stream?.removeTrack(old); old.stop(); }
+    if (track) this.stream?.addTrack(track);
+    this.audioTrack = track;
+    for (const pc of this.peers.values()) {
+      if (pc.atr) await pc.atr.sender.replaceTrack(track).catch(() => {});
+      else if (track && pc.signalingState === "stable") {
+        pc.atr = pc.addTransceiver(track, { direction: "sendonly", streams: [this.stream] });
+        await pc.setLocalDescription(await pc.createOffer());
+        this.signal(pc.viewer.id, { sdp: pc.localDescription });
+      }
+    }
+    this.renderAudio();
+  },
+
+  /** Escolha da fonte de áudio: "" = do navegador; "?" = liberar a lista; senão, um dispositivo. */
+  async setAudioSrc(id) {
+    if (id === "?") {
+      try { (await navigator.mediaDevices.getUserMedia({ audio: true })).getTracks().forEach(t => t.stop()); }
+      catch { toast("Sem permissão de microfone o navegador não mostra os nomes dos dispositivos."); }
+      await this.renderAudioSrc();
+      return toast("Agora escolha o dispositivo na lista.");
+    }
+    this.audioSrc = id; store.set("audioSrc", id);
+    if (!this.live) return;
+    this.wantAudio = true;
+    if (!id) {
+      // volta ao som do navegador: só dá pelo seletor de tela de novo
+      try { await this.capture(); } catch (e) { if (e.name !== "NotAllowedError") toast("Erro: " + e.message); }
+      return;
+    }
+    try { await this.swapAudio(await this.deviceTrack(id)); }
+    catch (e) { toast("Não consegui abrir o dispositivo de áudio: " + e.message); }
+  },
+
+  async renderAudioSrc() {
+    const sel = $("#host-asrc");
+    const all = await navigator.mediaDevices?.enumerateDevices?.().catch(() => []) || [];
+    const devs = all.filter(d => d.kind === "audioinput" && d.label && !["default", "communications"].includes(d.deviceId));
+    const opts = [new Option("Do navegador (som do PC inteiro ou da aba)", "")];
+    // cabos virtuais primeiro: é para isso que serve esta lista
+    devs.sort((a, b) => /cable|voicemeeter|virtual/i.test(b.label) - /cable|voicemeeter|virtual/i.test(a.label))
+      .forEach(d => opts.push(new Option(d.label, d.deviceId)));
+    if (!devs.length) opts.push(new Option("Usar um dispositivo (ex.: VB-CABLE)…", "?"));
+    if (this.audioSrc && !devs.some(d => d.deviceId === this.audioSrc)) opts.push(new Option("Dispositivo salvo", this.audioSrc));
+    sel.replaceChildren(...opts);
+    sel.value = this.audioSrc;
   },
 
   /** Começa a transmitir na sala (a captura já foi feita). */
@@ -1291,7 +1371,11 @@ const host = {
         const d = msg.data, v = this.viewers.get(msg.from);
         if (d.hide) this.closePeer(msg.from);                 // a pessoa ocultou minha tela: paro de enviar para ela
         else if (d.show) { if (v) this.offerTo(v); }
-        else { const pc = this.peers.get(msg.from); if (pc) await applySignal(pc, d, r => this.signal(msg.from, r)); }
+        else {
+          const pc = this.peers.get(msg.from);
+          if (d.sdp?.type === "answer") d.sdp = { type: "answer", sdp: opusStereo(d.sdp.sdp) };
+          if (pc) await applySignal(pc, d, r => this.signal(msg.from, r));
+        }
         break;
       }
       case "error": toast(msg.message); this.stop(); break;
@@ -1378,6 +1462,7 @@ const host = {
       return this.renderAudio();
     }
     this.wantAudio = true;
+    if (this.audioSrc) return this.setAudioSrc(this.audioSrc);
     try { await this.capture(); } catch (e) { if (e.name !== "NotAllowedError") toast("Erro: " + e.message); }
     if (!this.audioTrack) {
       this.wantAudio = false;
@@ -1469,6 +1554,7 @@ const host = {
     const sel = $("#host-codec");
     sel.replaceChildren(...[...$("#codec").options].map(o => new Option(o.text.split(":")[0], o.value)));
     sel.value = this.codec;
+    this.renderAudioSrc();
   },
 
   stop() {
@@ -1500,6 +1586,8 @@ async function startSharing(code, create = {}) {
 $("#pause").onclick = () => host.togglePause();
 $("#host-audio").onclick = () => host.toggleAudio();
 $("#host-codec").onchange = e => host.setCodec(e.target.value);
+$("#host-asrc").onchange = e => host.setAudioSrc(e.target.value);
+navigator.mediaDevices?.addEventListener?.("devicechange", () => host.live && host.renderAudioSrc());
 $("#diag-copy").onclick = () => navigator.clipboard?.writeText($("#diag").textContent).then(() => toast("Diagnóstico copiado."), () => {});
 
 /* ---------------- atalhos ---------------- */
